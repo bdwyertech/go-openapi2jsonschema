@@ -16,6 +16,7 @@ go get github.com/bdwyertech/go-openapi2jsonschema
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 
@@ -43,6 +44,18 @@ func main() {
 schema, err := openapi2jsonschema.ConvertSchema(input, "io.k8s.api.core.v1.Pod")
 ```
 
+### Convert by Kubernetes Kind
+
+```go
+schema, err := openapi2jsonschema.ConvertSchemaByKindSuffix(input, "HorizontalPodAutoscaler")
+```
+
+The converter looks for a component key ending in `.HorizontalPodAutoscaler`.
+If no key matches, it returns a “not found” error. If multiple keys match
+(for example, both `v1` and `v2`), it returns an “ambiguous” error listing
+the matching keys. Use `ConvertSchema` with the full component key to select
+a specific version.
+
 ### Convert to JSON bytes directly
 
 ```go
@@ -54,6 +67,11 @@ jsonBytes, err := openapi2jsonschema.ConvertToJSON(input)
 ```go
 schema, err := openapi2jsonschema.ConvertReader(resp.Body)
 ```
+
+### Errors
+
+If a component schema or one of its nested schemas cannot be built, conversion
+fails with an error that names the component instead of returning a partial schema.
 
 ## Options
 
@@ -79,7 +97,7 @@ schema, _ := openapi2jsonschema.Convert(input,
 | OpenAPI 3.x | JSON Schema Draft 2020-12 |
 |---|---|
 | `#/components/schemas/X` | `#/$defs/X` |
-| `nullable: true` | `type: ["string", "null"]` |
+| `type: T` + `nullable: true` | `type: [T, "null"]`; `nullable: true` has no effect when `type` is absent |
 | `discriminator` | stripped |
 | `xml` | stripped |
 | `externalDocs` | stripped |

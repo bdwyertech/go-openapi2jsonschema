@@ -185,6 +185,33 @@ func TestConvertSchema_KubernetesPod(t *testing.T) {
 	}
 }
 
+// Property 3 success example (condition 6.4).
+func TestConvert_KubernetesAllComponentsPresent(t *testing.T) {
+	input, err := os.ReadFile("testdata/k8s-openapi-v3-sample.json")
+	if err != nil {
+		t.Fatalf("reading test fixture: %v", err)
+	}
+	var doc struct {
+		Components struct {
+			Schemas map[string]json.RawMessage `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(input, &doc); err != nil {
+		t.Fatalf("decoding test fixture: %v", err)
+	}
+	want := len(doc.Components.Schemas)
+	if want == 0 {
+		t.Fatal("test fixture has no component schemas")
+	}
+	root, err := Convert(input)
+	if err != nil || root == nil {
+		t.Fatalf("Convert() = (%+v, %v), want a root schema without error", root, err)
+	}
+	if got := len(root.Defs); got != want {
+		t.Errorf("len($defs) = %d, want %d", got, want)
+	}
+}
+
 func contains(s, substr string) bool {
 	return len(s) >= len(substr) && searchString(s, substr)
 }

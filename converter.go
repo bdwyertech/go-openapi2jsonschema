@@ -8,6 +8,7 @@ import (
 
 	"github.com/pb33f/libopenapi"
 	"github.com/pb33f/libopenapi/datamodel/high/base"
+	"github.com/pb33f/libopenapi/datamodel/high/v3"
 	"github.com/pb33f/libopenapi/orderedmap"
 )
 
@@ -29,7 +30,7 @@ func Convert(input []byte, opts ...Option) (*JSONSchema, error) {
 		return nil, fmt.Errorf("failed to build OpenAPI 3.x model")
 	}
 
-	return buildRootSchema(model.Model.Components.Schemas, cfg)
+	return buildRootSchema(componentSchemas(model.Model.Components), cfg)
 }
 
 // ConvertReader reads an OpenAPI 3.x document from an io.Reader and returns
@@ -43,8 +44,8 @@ func ConvertReader(r io.Reader, opts ...Option) (*JSONSchema, error) {
 }
 
 // ConvertSchema parses an OpenAPI 3.x document and returns a JSON Schema
-// for a single named schema. The root schema will have a $ref pointing
-// to the named schema in $defs, and only referenced schemas are included.
+// whose root $ref points to the named schema. All component schemas are
+// included in $defs.
 func ConvertSchema(input []byte, schemaName string, opts ...Option) (*JSONSchema, error) {
 	cfg := newConfig(opts)
 
@@ -61,7 +62,7 @@ func ConvertSchema(input []byte, schemaName string, opts ...Option) (*JSONSchema
 		return nil, fmt.Errorf("failed to build OpenAPI 3.x model")
 	}
 
-	schemas := model.Model.Components.Schemas
+	schemas := componentSchemas(model.Model.Components)
 	if schemas == nil {
 		return nil, fmt.Errorf("no schemas found in OpenAPI document")
 	}
@@ -72,7 +73,6 @@ func ConvertSchema(input []byte, schemaName string, opts ...Option) (*JSONSchema
 		return nil, fmt.Errorf("schema %q not found in components/schemas", schemaName)
 	}
 
-	// Build all defs (could optimize to only include referenced schemas later)
 	defs, err := buildDefs(schemas, cfg)
 	if err != nil {
 		return nil, err
@@ -80,7 +80,7 @@ func ConvertSchema(input []byte, schemaName string, opts ...Option) (*JSONSchema
 
 	root := &JSONSchema{
 		Schema: schemaDraft202012,
-		Ref:    "#/$defs/" + schemaName,
+		Ref:    "#/$defs/" + escapeJSONPointer(schemaName),
 		Defs:   defs,
 	}
 	if cfg.schemaID != "" {
@@ -110,22 +110,27 @@ func ConvertSchemaByKindSuffix(input []byte, kind string, opts ...Option) (*JSON
 		return nil, fmt.Errorf("failed to build OpenAPI 3.x model")
 	}
 
-	schemas := model.Model.Components.Schemas
+	schemas := componentSchemas(model.Model.Components)
 	if schemas == nil {
 		return nil, fmt.Errorf("no schemas found in OpenAPI document")
 	}
 
-	// Find the full schema name by suffix match
 	suffix := "." + kind
-	var schemaName string
+	var matches []string
 	for pair := schemas.First(); pair != nil; pair = pair.Next() {
 		if strings.HasSuffix(pair.Key(), suffix) {
-			schemaName = pair.Key()
-			break
+			matches = append(matches, pair.Key())
 		}
 	}
-	if schemaName == "" {
+	var schemaName string
+	switch len(matches) {
+	case 0:
 		return nil, fmt.Errorf("schema not found for kind %q (suffix %q)", kind, suffix)
+	case 1:
+		schemaName = matches[0]
+	default:
+		return nil, fmt.Errorf("kind %q is ambiguous: %d schemas match suffix %q: %s",
+			kind, len(matches), suffix, strings.Join(matches, ", "))
 	}
 
 	defs, err := buildDefs(schemas, cfg)
@@ -135,7 +140,7 @@ func ConvertSchemaByKindSuffix(input []byte, kind string, opts ...Option) (*JSON
 
 	root := &JSONSchema{
 		Schema: schemaDraft202012,
-		Ref:    "#/$defs/" + schemaName,
+		Ref:    "#/$defs/" + escapeJSONPointer(schemaName),
 		Defs:   defs,
 	}
 	if cfg.schemaID != "" {
@@ -153,6 +158,13 @@ func ConvertToJSON(input []byte, opts ...Option) ([]byte, error) {
 		return nil, err
 	}
 	return json.MarshalIndent(schema, "", "  ")
+}
+
+func componentSchemas(c *v3.Components) *orderedmap.Map[string, *base.SchemaProxy] {
+	if c == nil {
+		return nil
+	}
+	return c.Schemas
 }
 
 // buildRootSchema constructs the root JSON Schema with all component schemas as $defs.
@@ -186,10 +198,11 @@ func buildDefs(schemas *orderedmap.Map[string, *base.SchemaProxy], cfg *config) 
 		if proxy == nil {
 			continue
 		}
-		js := transformSchema(proxy, cfg)
-		if js != nil {
-			defs[name] = js
+		js, err := transformSchema(proxy, cfg)
+		if err != nil {
+			return nil, fmt.Errorf("component %q: %w", name, err)
 		}
+		defs[name] = js
 	}
 
 	if len(defs) == 0 {

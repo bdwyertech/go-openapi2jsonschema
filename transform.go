@@ -1,40 +1,39 @@
 package openapi2jsonschema
 
 import (
+	"errors"
+	"fmt"
+
 	"github.com/pb33f/go-yaml"
 	"github.com/pb33f/libopenapi/datamodel/high/base"
 	"github.com/pb33f/libopenapi/orderedmap"
 )
 
 // transformSchema converts a libopenapi Schema to a JSONSchema Draft 2020-12 schema.
-func transformSchema(proxy *base.SchemaProxy, cfg *config) *JSONSchema {
+func transformSchema(proxy *base.SchemaProxy, cfg *config) (*JSONSchema, error) {
 	if proxy == nil {
-		return nil
+		return nil, nil
 	}
 
 	// Handle $ref - if this proxy is a reference, emit a $ref node
 	ref := proxy.GetReference()
 	if ref != "" {
-		return &JSONSchema{Ref: rewriteRef(ref)}
+		return &JSONSchema{Ref: rewriteRef(ref)}, nil
 	}
 
 	schema, err := proxy.BuildSchema()
-	if err != nil || schema == nil {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if schema == nil {
+		return nil, errors.New("building schema: libopenapi returned no schema")
 	}
 
 	js := &JSONSchema{}
 
 	// Type and nullable
-	if len(schema.Type) > 0 {
-		types := make([]string, len(schema.Type))
-		copy(types, schema.Type)
-		if schema.Nullable != nil && *schema.Nullable {
-			types = append(types, "null")
-		}
+	if types := normalizeTypes(schema.Type, schema.Nullable != nil && *schema.Nullable); len(types) > 0 {
 		js.Type = &SchemaType{Types: types}
-	} else if schema.Nullable != nil && *schema.Nullable {
-		js.Type = SingleType("null")
 	}
 
 	// Metadata
@@ -105,7 +104,10 @@ func transformSchema(proxy *base.SchemaProxy, cfg *config) *JSONSchema {
 
 	// Array constraints
 	if schema.Items != nil && schema.Items.IsA() {
-		js.Items = transformSchema(schema.Items.A, cfg)
+		js.Items, err = transformSchema(schema.Items.A, cfg)
+		if err != nil {
+			return nil, fmt.Errorf("items: %w", err)
+		}
 	}
 	if schema.MaxItems != nil {
 		v := int64(*schema.MaxItems)
@@ -132,14 +134,21 @@ func transformSchema(proxy *base.SchemaProxy, cfg *config) *JSONSchema {
 
 	// Properties
 	if schema.Properties != nil {
-		js.Properties = transformOrderedSchemaMap(schema.Properties, cfg)
+		js.Properties, err = transformOrderedSchemaMap(schema.Properties, cfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// AdditionalProperties
 	if schema.AdditionalProperties != nil {
 		if schema.AdditionalProperties.IsA() {
 			// It's a schema
-			js.AdditionalProperties = SchemaValue(transformSchema(schema.AdditionalProperties.A, cfg))
+			additional, err := transformSchema(schema.AdditionalProperties.A, cfg)
+			if err != nil {
+				return nil, fmt.Errorf("additionalProperties: %w", err)
+			}
+			js.AdditionalProperties = SchemaValue(additional)
 		} else {
 			// It's a boolean
 			js.AdditionalProperties = BoolSchema(schema.AdditionalProperties.B)
@@ -148,16 +157,28 @@ func transformSchema(proxy *base.SchemaProxy, cfg *config) *JSONSchema {
 
 	// Composition
 	if len(schema.AllOf) > 0 {
-		js.AllOf = transformSchemaSlice(schema.AllOf, cfg)
+		js.AllOf, err = transformSchemaSlice(schema.AllOf, "allOf", cfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(schema.AnyOf) > 0 {
-		js.AnyOf = transformSchemaSlice(schema.AnyOf, cfg)
+		js.AnyOf, err = transformSchemaSlice(schema.AnyOf, "anyOf", cfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(schema.OneOf) > 0 {
-		js.OneOf = transformSchemaSlice(schema.OneOf, cfg)
+		js.OneOf, err = transformSchemaSlice(schema.OneOf, "oneOf", cfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if schema.Not != nil {
-		js.Not = transformSchema(schema.Not, cfg)
+		js.Not, err = transformSchema(schema.Not, cfg)
+		if err != nil {
+			return nil, fmt.Errorf("not: %w", err)
+		}
 	}
 
 	// ReadOnly / WriteOnly
@@ -175,38 +196,65 @@ func transformSchema(proxy *base.SchemaProxy, cfg *config) *JSONSchema {
 		js.Extensions = transformYAMLExtensions(schema.Extensions, cfg)
 	}
 
-	return js
+	return js, nil
+}
+
+func normalizeTypes(types []string, nullable bool) []string {
+	if len(types) == 0 {
+		return nil
+	}
+
+	seen := make(map[string]bool, len(types))
+	result := make([]string, 0, len(types)+1)
+	for _, typ := range types {
+		if !seen[typ] {
+			seen[typ] = true
+			result = append(result, typ)
+		}
+	}
+	if nullable && !seen["null"] {
+		result = append(result, "null")
+	}
+	return result
 }
 
 // transformSchemaSlice converts a slice of SchemaProxy to JSONSchema slices.
-func transformSchemaSlice(proxies []*base.SchemaProxy, cfg *config) []*JSONSchema {
+func transformSchemaSlice(proxies []*base.SchemaProxy, keyword string, cfg *config) ([]*JSONSchema, error) {
 	result := make([]*JSONSchema, 0, len(proxies))
-	for _, p := range proxies {
-		if s := transformSchema(p, cfg); s != nil {
+	for i, p := range proxies {
+		s, err := transformSchema(p, cfg)
+		if err != nil {
+			return nil, fmt.Errorf("%s[%d]: %w", keyword, i, err)
+		}
+		if s != nil {
 			result = append(result, s)
 		}
 	}
 	if len(result) == 0 {
-		return nil
+		return nil, nil
 	}
-	return result
+	return result, nil
 }
 
 // transformOrderedSchemaMap converts an ordered map of schema proxies to a Go map.
-func transformOrderedSchemaMap(om *orderedmap.Map[string, *base.SchemaProxy], cfg *config) map[string]*JSONSchema {
+func transformOrderedSchemaMap(om *orderedmap.Map[string, *base.SchemaProxy], cfg *config) (map[string]*JSONSchema, error) {
 	if om == nil {
-		return nil
+		return nil, nil
 	}
 	result := make(map[string]*JSONSchema)
 	for pair := om.First(); pair != nil; pair = pair.Next() {
-		if s := transformSchema(pair.Value(), cfg); s != nil {
+		s, err := transformSchema(pair.Value(), cfg)
+		if err != nil {
+			return nil, fmt.Errorf("properties[%q]: %w", pair.Key(), err)
+		}
+		if s != nil {
 			result[pair.Key()] = s
 		}
 	}
 	if len(result) == 0 {
-		return nil
+		return nil, nil
 	}
-	return result
+	return result, nil
 }
 
 // transformYAMLExtensions filters and converts extension fields from YAML nodes based on config.
